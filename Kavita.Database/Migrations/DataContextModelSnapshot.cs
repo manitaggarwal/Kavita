@@ -2696,6 +2696,30 @@ namespace Kavita.Database.Migrations
                     b.ToTable("AppUserAnnotation");
                 });
 
+            modelBuilder.Entity("Kavita.Models.Entities.User.AppUserAnnotationTombstone", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("AnnotationId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("AppUserId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("DeletedUtc")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AnnotationId");
+
+                    b.HasIndex("AppUserId", "DeletedUtc");
+
+                    b.ToTable("AppUserAnnotationTombstone");
+                });
+
             modelBuilder.Entity("Kavita.Models.Entities.User.AppUserAuthKey", b =>
                 {
                     b.Property<int>("Id")

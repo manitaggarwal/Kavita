@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,4 +25,16 @@ public interface IAnnotationRepository
     Task<IList<FullAnnotationDto>> GetFullAnnotations(int userId, IList<int> annotationIds, CancellationToken ct = default);
     Task<PagedList<AnnotationDto>> GetAnnotationDtos(int userId, AnnotationFilterDto filter, UserParams userParams, CancellationToken ct = default);
     Task<List<SeriesDto>> GetSeriesWithAnnotations(int userId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Own annotations only (no social visibility). Ordered by Id for full snapshot pagination.
+    /// </summary>
+    Task<IList<AppUserAnnotation>> GetOwnAnnotationsForSyncAsync(int userId, int afterId, int limit, CancellationToken ct = default);
+
+    /// <summary>
+    /// Own annotations modified at or after the watermark. Ordered by LastModifiedUtc, Id.
+    /// </summary>
+    Task<IList<AppUserAnnotation>> GetOwnAnnotationsModifiedSinceAsync(int userId, DateTime sinceUtc, int afterId, int limit, CancellationToken ct = default);
+
+    Task<IList<AppUserAnnotationTombstone>> GetOwnTombstonesSinceAsync(int userId, DateTime sinceUtc, int afterTombstoneId, int limit, CancellationToken ct = default);
 }

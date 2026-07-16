@@ -242,6 +242,215 @@ public class AnnotationService(
         }
     }
 
+    /// <summary>
+    /// Private multi-user companion sync contract. Always scopes to AppUserId == userId.
+    /// </summary>
+    public async Task<HighlightsSyncResponseDto> GetHighlightsSync(int userId, string? cursor, int limit,
+        bool fullSnapshot, CancellationToken ct = default)
+    {
+        limit = Math.Clamp(limit <= 0 ? 100 : limit, 1, 500);
+        var settings = await unitOfWork.SettingsRepository.GetSettingsDtoAsync(ct);
+        var hostname = !string.IsNullOrWhiteSpace(settings.HostName)
+            ? settings.HostName.TrimEnd('/')
+            : $"http://localhost:{Configuration.Port}";
+
+        var user = await unitOfWork.UserRepository.GetUserByIdAsync(userId, AppUserIncludes.UserPreferences, ct);
+        var cursorState = HighlightsSyncCursor.Decode(cursor);
+
+        // Default: full snapshot when no cursor or caller requests full.
+        var useFull = fullSnapshot || cursorState == null || cursorState.Phase == HighlightsSyncCursor.Phases.Full;
+        if (useFull)
+        {
+            return await BuildFullSnapshotPage(userId, user, hostname, cursorState, limit, ct);
+        }
+
+        if (cursorState!.Phase == HighlightsSyncCursor.Phases.Deletes)
+        {
+            return await BuildDeletesPage(userId, hostname, cursorState, limit, ct);
+        }
+
+        return await BuildIncrementalUpsertsPage(userId, user, hostname, cursorState, limit, ct);
+    }
+
+    private async Task<HighlightsSyncResponseDto> BuildFullSnapshotPage(int userId, AppUser? user, string hostname,
+        HighlightsSyncCursor? cursorState, int limit, CancellationToken ct)
+    {
+        var afterId = cursorState is { Phase: HighlightsSyncCursor.Phases.Full } ? cursorState.LastId : 0;
+        var batch = await unitOfWork.AnnotationRepository.GetOwnAnnotationsForSyncAsync(userId, afterId, limit + 1, ct);
+        var hasMore = batch.Count > limit;
+        var page = hasMore ? batch.Take(limit).ToList() : batch.ToList();
+        var changes = page.Select(a => ToUpsertChange(a, user, hostname)).ToList();
+
+        string? nextCursor;
+        if (hasMore)
+        {
+            nextCursor = HighlightsSyncCursor.Encode(new HighlightsSyncCursor
+            {
+                Phase = HighlightsSyncCursor.Phases.Full,
+                LastId = page.Count == 0 ? afterId : page[^1].Id
+            });
+        }
+        else
+        {
+            // Hand off to incremental watermark after a successful full pass.
+            var watermark = page.Count == 0
+                ? DateTime.UtcNow
+                : page.Max(a => a.LastModifiedUtc);
+            nextCursor = HighlightsSyncCursor.Encode(new HighlightsSyncCursor
+            {
+                Phase = HighlightsSyncCursor.Phases.Upserts,
+                SinceUtc = watermark,
+                LastId = 0,
+                LastTombstoneId = 0
+            });
+        }
+
+        return new HighlightsSyncResponseDto
+        {
+            SchemaVersion = 1,
+            Mode = "full",
+            HasMore = hasMore,
+            NextCursor = nextCursor,
+            Changes = changes
+        };
+    }
+
+    private async Task<HighlightsSyncResponseDto> BuildIncrementalUpsertsPage(int userId, AppUser? user, string hostname,
+        HighlightsSyncCursor cursorState, int limit, CancellationToken ct)
+    {
+        var since = cursorState.SinceUtc ?? DateTime.MinValue;
+        var batch = await unitOfWork.AnnotationRepository.GetOwnAnnotationsModifiedSinceAsync(
+            userId, since, cursorState.LastId, limit + 1, ct);
+        var hasMore = batch.Count > limit;
+        var page = hasMore ? batch.Take(limit).ToList() : batch.ToList();
+        var changes = page.Select(a => ToUpsertChange(a, user, hostname)).ToList();
+
+        string nextCursor;
+        if (hasMore)
+        {
+            var last = page[^1];
+            nextCursor = HighlightsSyncCursor.Encode(new HighlightsSyncCursor
+            {
+                Phase = HighlightsSyncCursor.Phases.Upserts,
+                SinceUtc = last.LastModifiedUtc,
+                LastId = last.Id,
+                LastTombstoneId = cursorState.LastTombstoneId
+            });
+        }
+        else
+        {
+            nextCursor = HighlightsSyncCursor.Encode(new HighlightsSyncCursor
+            {
+                Phase = HighlightsSyncCursor.Phases.Deletes,
+                SinceUtc = since,
+                LastId = 0,
+                LastTombstoneId = 0
+            });
+            // Immediately include first delete page when room remains? Keep simple: next client call streams deletes.
+        }
+
+        return new HighlightsSyncResponseDto
+        {
+            SchemaVersion = 1,
+            Mode = "incremental",
+            // When upserts finish, client continues into the deletes phase via nextCursor.
+            HasMore = true,
+            NextCursor = nextCursor,
+            Changes = changes
+        };
+    }
+
+    private async Task<HighlightsSyncResponseDto> BuildDeletesPage(int userId, string hostname,
+        HighlightsSyncCursor cursorState, int limit, CancellationToken ct)
+    {
+        var since = cursorState.SinceUtc ?? DateTime.MinValue;
+        var batch = await unitOfWork.AnnotationRepository.GetOwnTombstonesSinceAsync(
+            userId, since, cursorState.LastTombstoneId, limit + 1, ct);
+        var hasMore = batch.Count > limit;
+        var page = hasMore ? batch.Take(limit).ToList() : batch.ToList();
+        var changes = page.Select(t => new HighlightsSyncChangeDto
+        {
+            Operation = "delete",
+            AnnotationId = t.AnnotationId,
+            DeletedUtc = t.DeletedUtc
+        }).ToList();
+
+        string? nextCursor;
+        if (hasMore)
+        {
+            var last = page[^1];
+            nextCursor = HighlightsSyncCursor.Encode(new HighlightsSyncCursor
+            {
+                Phase = HighlightsSyncCursor.Phases.Deletes,
+                SinceUtc = last.DeletedUtc,
+                LastTombstoneId = last.Id
+            });
+        }
+        else
+        {
+            // Stable resume point for next incremental run (re-enter upserts phase with original since).
+            nextCursor = HighlightsSyncCursor.Encode(new HighlightsSyncCursor
+            {
+                Phase = HighlightsSyncCursor.Phases.Upserts,
+                SinceUtc = DateTime.UtcNow,
+                LastId = 0,
+                LastTombstoneId = 0
+            });
+        }
+
+        return new HighlightsSyncResponseDto
+        {
+            SchemaVersion = 1,
+            Mode = "incremental",
+            HasMore = hasMore,
+            NextCursor = nextCursor,
+            Changes = changes
+        };
+    }
+
+    private static HighlightsSyncChangeDto ToUpsertChange(AppUserAnnotation annotation, AppUser? user, string hostname)
+    {
+        var color = "#000000";
+        if (user?.UserPreferences?.BookReaderHighlightSlots != null)
+        {
+            var slot = user.UserPreferences.BookReaderHighlightSlots
+                .FirstOrDefault(s => s.SlotNumber == annotation.SelectedSlotIndex);
+            if (slot != null)
+            {
+                color = $"#{slot.Color.R:X2}{slot.Color.G:X2}{slot.Color.B:X2}";
+            }
+        }
+
+        var bookTitle = annotation.Chapter?.Volume?.Name ?? string.Empty;
+        var seriesTitle = annotation.Series?.Name ?? string.Empty;
+        var sourceUrl =
+            $"{hostname}/library/{annotation.LibraryId}/series/{annotation.SeriesId}/book/{annotation.ChapterId}?annotation={annotation.Id}";
+
+        return new HighlightsSyncChangeDto
+        {
+            Operation = "upsert",
+            Annotation = new HighlightsSyncAnnotationDto
+            {
+                Id = annotation.Id,
+                LibraryId = annotation.LibraryId,
+                SeriesId = annotation.SeriesId,
+                VolumeId = annotation.VolumeId,
+                ChapterId = annotation.ChapterId,
+                SeriesTitle = seriesTitle,
+                BookTitle = bookTitle,
+                ChapterTitle = annotation.ChapterTitle,
+                SelectedText = annotation.SelectedText ?? string.Empty,
+                Context = annotation.Context,
+                CommentHtml = annotation.CommentHtml,
+                HighlightColor = color,
+                PageNumber = annotation.PageNumber,
+                CreatedUtc = annotation.CreatedUtc,
+                LastModifiedUtc = annotation.LastModifiedUtc,
+                SourceUrl = sourceUrl
+            }
+        };
+    }
+
     private string StripHtml(string? html)
     {
         if (string.IsNullOrEmpty(html))
@@ -260,6 +469,44 @@ public class AnnotationService(
         {
             logger.LogError(exception, "Invalid html, cannot parse plain text");
             return string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Opaque cursor for highlights-sync pagination.
+    /// </summary>
+    private sealed class HighlightsSyncCursor
+    {
+        public static class Phases
+        {
+            public const string Full = "full";
+            public const string Upserts = "upserts";
+            public const string Deletes = "deletes";
+        }
+
+        public string Phase { get; set; } = Phases.Full;
+        public int LastId { get; set; }
+        public int LastTombstoneId { get; set; }
+        public DateTime? SinceUtc { get; set; }
+
+        public static string Encode(HighlightsSyncCursor cursor)
+        {
+            var json = JsonSerializer.Serialize(cursor);
+            return Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(json));
+        }
+
+        public static HighlightsSyncCursor? Decode(string? cursor)
+        {
+            if (string.IsNullOrWhiteSpace(cursor)) return null;
+            try
+            {
+                var json = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(cursor));
+                return JsonSerializer.Deserialize<HighlightsSyncCursor>(json);
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 }

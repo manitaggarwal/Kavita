@@ -9,6 +9,7 @@ using Kavita.API.Services;
 using Kavita.Common;
 using Kavita.Common.Helpers;
 using Kavita.Models.Constants;
+using Kavita.Models.DTOs.Annotations;
 using Kavita.Models.DTOs.Filtering.v2.Requests;
 using Kavita.Models.DTOs.Reader;
 using Kavita.Server.Attributes;
@@ -259,5 +260,24 @@ public class AnnotationController(
         }
 
         return File(bytes, "application/json", fileName + ".json");
+    }
+
+    /// <summary>
+    /// Private highlights sync for companion apps. Returns only the authenticated user's
+    /// own annotations (never social/shared rows), with upsert/delete changes and an opaque cursor.
+    /// Authenticate with JWT or user Auth Key (<c>x-api-key</c>).
+    /// </summary>
+    /// <param name="cursor">Opaque resume cursor from a previous response</param>
+    /// <param name="limit">Page size (1-500, default 100)</param>
+    /// <param name="full">When true, force a full snapshot from the start</param>
+    [HttpGet("highlights-sync")]
+    [ProducesResponseType(typeof(HighlightsSyncResponseDto), 200)]
+    public async Task<ActionResult<HighlightsSyncResponseDto>> HighlightsSync(
+        [FromQuery] string? cursor = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] bool full = false)
+    {
+        var result = await annotationService.GetHighlightsSync(UserId, cursor, limit, full, HttpContext.RequestAborted);
+        return Ok(result);
     }
 }

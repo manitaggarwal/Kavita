@@ -91,6 +91,7 @@ public sealed class DataContext : IdentityDbContext<AppUser, AppRole, int,
     public DbSet<AppUserChapterRating> AppUserChapterRating { get; set; } = null!;
     public DbSet<AppUserReadingProfile> AppUserReadingProfiles { get; set; } = null!;
     public DbSet<AppUserAnnotation> AppUserAnnotation { get; set; } = null!;
+    public DbSet<AppUserAnnotationTombstone> AppUserAnnotationTombstone { get; set; } = null!;
     public DbSet<EpubFont> EpubFont { get; set; } = null!;
     public DbSet<AppUserReadingSession> AppUserReadingSession { get; set; } = null!;
     public DbSet<AppUserReadingSessionActivityData> AppUserReadingSessionActivityData { get; set; } = null!;
@@ -350,6 +351,11 @@ public sealed class DataContext : IdentityDbContext<AppUser, AppRole, int,
         builder.Entity<AppUserAnnotation>()
             .PrimitiveCollection(a => a.Likes)
             .HasDefaultValue(new List<int>());
+
+        builder.Entity<AppUserAnnotationTombstone>()
+            .HasIndex(t => new { t.AppUserId, t.DeletedUtc });
+        builder.Entity<AppUserAnnotationTombstone>()
+            .HasIndex(t => t.AnnotationId);
 
         #endregion
 

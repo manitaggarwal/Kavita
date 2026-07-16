@@ -163,6 +163,74 @@ public class AnnotationServiceTests(ITestOutputHelper outputHelper): AbstractDbT
         await annotationRepo.Received().GetFullAnnotations(1, ids);
     }
 
+    [Fact]
+    public async Task HighlightsSync_ReturnsOnlyOwnAnnotations_AndSourceUrlUsesAnnotationQuery()
+    {
+        var (unitOfWork, context, mapper) = await CreateDatabase();
+        var (user, annotationService, _, chapter, _) = await Setup(unitOfWork, context, mapper);
+
+        await CreateSimpleAnnotation(annotationService, user, chapter);
+
+        // Second user with their own annotation must never appear in first user's sync.
+        var other = new AppUserBuilder("other", "other@localhost").Build();
+        context.AppUser.Add(other);
+        await unitOfWork.CommitAsync();
+        var otherAnnotation = new AppUserAnnotation
+        {
+            XPath = "x",
+            EndingXPath = "x",
+            SelectedText = "secret",
+            AppUserId = other.Id,
+            LibraryId = chapter.Volume.Series.LibraryId,
+            SeriesId = chapter.Volume.SeriesId,
+            VolumeId = chapter.VolumeId,
+            ChapterId = chapter.Id,
+            CreatedUtc = DateTime.UtcNow,
+            LastModifiedUtc = DateTime.UtcNow
+        };
+        context.AppUserAnnotation.Add(otherAnnotation);
+        await unitOfWork.CommitAsync();
+
+        var page = await annotationService.GetHighlightsSync(user.Id, cursor: null, limit: 50, fullSnapshot: true);
+        Assert.Equal(1, page.SchemaVersion);
+        Assert.Equal("full", page.Mode);
+        Assert.Single(page.Changes);
+        Assert.Equal("upsert", page.Changes[0].Operation);
+        Assert.NotNull(page.Changes[0].Annotation);
+        Assert.Equal("Something", page.Changes[0].Annotation!.SelectedText);
+        Assert.Contains("?annotation=", page.Changes[0].Annotation.SourceUrl);
+        Assert.DoesNotContain("annotationId=", page.Changes[0].Annotation.SourceUrl);
+        Assert.False(page.Changes.Any(c => c.Annotation?.SelectedText == "secret"));
+    }
+
+    [Fact]
+    public async Task HighlightsSync_DeleteCreatesTombstoneVisibleInIncremental()
+    {
+        var (unitOfWork, context, mapper) = await CreateDatabase();
+        var (user, annotationService, _, chapter, _) = await Setup(unitOfWork, context, mapper);
+        var created = await CreateSimpleAnnotation(annotationService, user, chapter);
+
+        var full = await annotationService.GetHighlightsSync(user.Id, null, 50, fullSnapshot: true);
+        Assert.False(full.HasMore);
+        Assert.NotNull(full.NextCursor);
+
+        var entity = await unitOfWork.AnnotationRepository.GetAnnotation(created.Id);
+        Assert.NotNull(entity);
+        unitOfWork.AnnotationRepository.Remove(entity!);
+        await unitOfWork.CommitAsync();
+
+        var inc = await annotationService.GetHighlightsSync(user.Id, full.NextCursor, 50, fullSnapshot: false);
+        // Drain upserts then deletes
+        var guard = 0;
+        while (inc.HasMore && guard++ < 10)
+        {
+            if (inc.Changes.Any(c => c.Operation == "delete")) break;
+            inc = await annotationService.GetHighlightsSync(user.Id, inc.NextCursor, 50, fullSnapshot: false);
+        }
+
+        Assert.Contains(inc.Changes, c => c.Operation == "delete" && c.AnnotationId == created.Id);
+    }
+
     private static async Task<AnnotationDto> CreateSimpleAnnotation(IAnnotationService annotationService, AppUser user, Chapter chapter)
     {
         return await annotationService.CreateAnnotation(user.Id, new AnnotationDto

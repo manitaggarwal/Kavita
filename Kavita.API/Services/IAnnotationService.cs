@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Kavita.Models.DTOs.Annotations;
 using Kavita.Models.DTOs.Reader;
 
 namespace Kavita.API.Services;
@@ -18,4 +19,10 @@ public interface IAnnotationService
     /// <param name="ct"></param>
     /// <returns></returns>
     Task<string> ExportAnnotations(int userId, IList<int>? annotationIds = null, CancellationToken ct = default);
+
+    /// <summary>
+    /// Private companion sync: own annotations only, flat paginated upsert/delete stream.
+    /// </summary>
+    Task<HighlightsSyncResponseDto> GetHighlightsSync(int userId, string? cursor, int limit, bool fullSnapshot,
+        CancellationToken ct = default);
 }

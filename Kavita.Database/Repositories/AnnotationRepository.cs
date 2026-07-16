@@ -36,12 +36,29 @@ public class AnnotationRepository(DataContext context, IMapper mapper) : IAnnota
 
     public void Remove(AppUserAnnotation annotation)
     {
+        context.AppUserAnnotationTombstone.Add(new AppUserAnnotationTombstone
+        {
+            AnnotationId = annotation.Id,
+            AppUserId = annotation.AppUserId,
+            DeletedUtc = DateTime.UtcNow
+        });
         context.AppUserAnnotation.Remove(annotation);
     }
 
     public void Remove(IEnumerable<AppUserAnnotation> annotations)
     {
-        context.AppUserAnnotation.RemoveRange(annotations);
+        var list = annotations.ToList();
+        var now = DateTime.UtcNow;
+        foreach (var annotation in list)
+        {
+            context.AppUserAnnotationTombstone.Add(new AppUserAnnotationTombstone
+            {
+                AnnotationId = annotation.Id,
+                AppUserId = annotation.AppUserId,
+                DeletedUtc = now
+            });
+        }
+        context.AppUserAnnotation.RemoveRange(list);
     }
 
     public async Task<AnnotationDto?> GetAnnotationDto(int id, CancellationToken ct = default)
@@ -186,6 +203,49 @@ public class AnnotationRepository(DataContext context, IMapper mapper) : IAnnota
             .RestrictBySocialPreferences(userId, userPreferences)
             .ProjectTo<FullAnnotationDto>(mapper.ConfigurationProvider)
             .OrderFullAnnotation()
+            .ToListAsync(ct);
+    }
+
+    public async Task<IList<AppUserAnnotation>> GetOwnAnnotationsForSyncAsync(int userId, int afterId, int limit,
+        CancellationToken ct = default)
+    {
+        return await context.AppUserAnnotation
+            .AsNoTracking()
+            .Include(a => a.Series)
+            .Include(a => a.Chapter)
+            .ThenInclude(c => c.Volume)
+            .Where(a => a.AppUserId == userId && a.Id > afterId)
+            .OrderBy(a => a.Id)
+            .Take(limit)
+            .ToListAsync(ct);
+    }
+
+    public async Task<IList<AppUserAnnotation>> GetOwnAnnotationsModifiedSinceAsync(int userId, DateTime sinceUtc,
+        int afterId, int limit, CancellationToken ct = default)
+    {
+        return await context.AppUserAnnotation
+            .AsNoTracking()
+            .Include(a => a.Series)
+            .Include(a => a.Chapter)
+            .ThenInclude(c => c.Volume)
+            .Where(a => a.AppUserId == userId &&
+                        (a.LastModifiedUtc > sinceUtc || (a.LastModifiedUtc == sinceUtc && a.Id > afterId)))
+            .OrderBy(a => a.LastModifiedUtc)
+            .ThenBy(a => a.Id)
+            .Take(limit)
+            .ToListAsync(ct);
+    }
+
+    public async Task<IList<AppUserAnnotationTombstone>> GetOwnTombstonesSinceAsync(int userId, DateTime sinceUtc,
+        int afterTombstoneId, int limit, CancellationToken ct = default)
+    {
+        return await context.AppUserAnnotationTombstone
+            .AsNoTracking()
+            .Where(t => t.AppUserId == userId &&
+                        (t.DeletedUtc > sinceUtc || (t.DeletedUtc == sinceUtc && t.Id > afterTombstoneId)))
+            .OrderBy(t => t.DeletedUtc)
+            .ThenBy(t => t.Id)
+            .Take(limit)
             .ToListAsync(ct);
     }
 }
