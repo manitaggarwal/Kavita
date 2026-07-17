@@ -1,0 +1,74 @@
+# Multi-stage source build of Kavita for local companion development.
+# Produces an image that includes local changes such as highlights-sync.
+# Used by highlights-companion/compose.yaml (build context: this directory).
+
+# ---- UI ----
+FROM node:22-bookworm-slim AS ui
+WORKDIR /src/UI/Web
+COPY UI/Web/package.json UI/Web/package-lock.json ./
+RUN npm ci --legacy-peer-deps
+COPY UI/Web/ ./
+RUN npm run prod
+
+# ---- .NET publish ----
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble AS build
+ARG TARGETARCH
+WORKDIR /src
+COPY global.json ./
+COPY Kavita.Common/ Kavita.Common/
+COPY Kavita.Models/ Kavita.Models/
+COPY Kavita.API/ Kavita.API/
+COPY Kavita.Database/ Kavita.Database/
+COPY Kavita.Services/ Kavita.Services/
+COPY Kavita.Server/ Kavita.Server/
+COPY Logo/ Logo/
+COPY favicon.ico ./
+
+# Ship the Angular UI with the server publish
+COPY --from=ui /src/UI/Web/dist/browser/ /src/Kavita.Server/wwwroot/
+
+# Map Docker TARGETARCH -> .NET RID (amd64->linux-x64, arm64->linux-arm64)
+RUN set -eux; \
+    case "$TARGETARCH" in \
+      amd64) RID=linux-x64 ;; \
+      arm64) RID=linux-arm64 ;; \
+      arm)   RID=linux-arm ;; \
+      *) echo "Unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    echo "Publishing Kavita for $RID"; \
+    dotnet restore Kavita.Server/Kavita.Server.csproj -r "$RID"; \
+    dotnet publish Kavita.Server/Kavita.Server.csproj \
+      -c Release \
+      -r "$RID" \
+      --self-contained true \
+      --no-restore \
+      -o /app/publish; \
+    mv /app/publish/Kavita.Server /app/publish/Kavita; \
+    rm -rf /app/publish/BuildHost-net472 \
+           /app/publish/BuildHost-netcore \
+           /app/publish/config/cache-long
+
+# ---- Runtime (aligned with production Dockerfile) ----
+FROM ubuntu:noble
+
+COPY --from=build /app/publish /kavita
+COPY Kavita.Server/config/appsettings.json /tmp/config/appsettings.json
+COPY entrypoint.sh /entrypoint.sh
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libicu-dev libgdiplus curl tzdata \
+ && rm -rf /var/lib/apt/lists/* \
+ && chmod +x /entrypoint.sh /kavita/Kavita
+
+EXPOSE 5000
+WORKDIR /kavita
+
+HEALTHCHECK --interval=30s --timeout=15s --start-period=45s --retries=3 \
+  CMD curl -fsS http://localhost:5000/api/health || exit 1
+
+ENV DOTNET_RUNNING_IN_CONTAINER=true
+ENV TZ=UTC
+
+ENTRYPOINT ["/bin/bash"]
+CMD ["/entrypoint.sh"]

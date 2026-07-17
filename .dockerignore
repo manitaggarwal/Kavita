@@ -1,0 +1,25 @@
+**/.git
+**/.jj
+**/.vs
+**/.idea
+**/bin
+**/obj
+**/node_modules
+**/dist
+**/_output
+**/Test Data
+**/TestResults
+**/*.user
+**/*.DotSettings.user
+**/wwwroot
+!Kavita.Server/wwwroot/.gitkeep
+UI/Web/dist
+UI/Web/node_modules
+Kavita.Benchmark
+Kavita.Integration.Tests
+**/*.md
+!LICENSE
+!INSTALL.txt
+.github
+scripts
+openapi.json
